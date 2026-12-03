@@ -9,6 +9,7 @@ import { splitSections, KIND_KO, isQuestionRow, hdr } from './sections.mjs';
 import { tidyEmph } from './emphasis.mjs';
 import { tableList, emphSummary } from './extras.mjs';
 import { isBmp, decodeBmp } from './bmp.mjs';
+import { findFree, cleanImgRefs, imagesDir } from './mdfix.mjs';
 // sharp 는 BMP 를 못 읽어서 직접 풀어 넘긴다 (풀지 못하면 sharp 에 그대로: 실패하면 원본을 남긴다)
 const toSharp=d=>{ const x=isBmp(d)&&decodeBmp(d); return x? sharp(x.data,{raw:{width:x.width,height:x.height,channels:x.channels}}) : sharp(d); };
 
@@ -76,7 +77,7 @@ function applyMarks(blocks, paras, secOf){
   const H=holders(blocks); let hi=0, hoff=0, hit=0, miss=0; const emph=[];
   const want=[]; for(const p of paras) for(const s of p.segs){ const t=s.t.trim(); if(t.length<2) continue; if(s.cls||s.bold) want.push({...s,t}); }
   for(const s of want){ let found=false;
-    for(let h=hi; h<Math.min(H.length,hi+60); h++){ const o=H[h].o, txt=o.text||''; const at=txt.indexOf(s.t, h===hi?hoff:0); if(at<0) continue;
+    for(let h=hi; h<Math.min(H.length,hi+60); h++){ const o=H[h].o, txt=o.text||''; const at=findFree(txt, s.t, h===hi?hoff:0); if(at<0) continue;
       if(s.cls){ o.text=txt.slice(0,at)+OPEN[s.cls]+s.t+CLOSE[s.cls]+txt.slice(at+s.t.length); }
       hi=h; hoff=at+s.t.length+(s.cls?2:0); found=true;
       const sec=secOf[H[h].top]; const king=/王/.test(s.t);
@@ -96,8 +97,8 @@ function applyMarks(blocks, paras, secOf){
   return {hit,miss,emph:tidyEmph(emph)};
 }
 
-const finishMd=md=>md.replace(//g,'<r>').replace(//g,'</r>').replace(//g,'==').replace(//g,'==').replace(//g,'<g>').replace(//g,'</g>')
-  .replace(/<r>(\s*)<\/r>|<g>(\s*)<\/g>|==(\s*)==/g,'$1$2$3');
+const finishMd=md=>imagesDir(cleanImgRefs(md).replace(//g,'<r>').replace(//g,'</r>').replace(//g,'==').replace(//g,'==').replace(//g,'<g>').replace(//g,'</g>')
+  .replace(/<r>(\s*)<\/r>|<g>(\s*)<\/g>|==(\s*)==/g,'$1$2$3'));
 
 // ---------- main
 let rhwp=null; async function toHwpx(bytes){ if(!rhwp){ rhwp=await import(new URL('../node_modules/@rhwp/core/rhwp.js', import.meta.url)); await rhwp.default({module_or_path:fs.readFileSync(new URL('../node_modules/@rhwp/core/rhwp_bg.wasm', import.meta.url))}); } const d=new rhwp.HwpDocument(new Uint8Array(bytes)); const x=d.exportHwpx(); d.free?.(); return x; }
@@ -109,7 +110,7 @@ for(const fp of files){
   const paras=await readStyles(isHwp? await toHwpx(buf) : buf);
   const base=path.basename(fp).normalize('NFC').replace(/\.hwpx?$/i,''), od=path.join(OUT,base);
   // sections
-  const { secs, secOf, headerStyle, hasSummary } = splitSections(r.blocks);
+  const { secs, secOf, headerStyle, hasSummary, warnings } = splitSections(r.blocks);
   const {hit,miss,emph}=applyMarks(r.blocks, paras, secOf);
   const OUTS=[['머리말',['prelude']],['급분바',['summary']],['문족',['exam','practice']],['본문',['body']]];
   const keepKinds=new Set(OUTS.flatMap(o=>o[1]));
@@ -136,10 +137,12 @@ for(const fp of files){
   const imgsOf=s=>{ const set=new Set(); for(const blk of s.blocks) for(const m of JSON.stringify(blk.table?blk.table.cells.map(r=>r.map(c=>c.text)):blk.text||'').matchAll(/image_\d+\.[a-z]+/g)) set.add(m[0]); for(const blk of s.blocks) if(blk.type==='image') set.add('?'); return set.size; };
   fs.writeFileSync(path.join(od,'구성.json'), JSON.stringify({source:path.basename(fp).normalize('NFC'), header_style:headerStyle, has_summary:hasSummary,
     // 먼저 읽을 것: 급분바가 잡히면 급분바·문족, 안 잡히면(fallback) 본문·문족. 본문은 필요할 때만
+    warnings,
     read_order: hasSummary? ['급분바.md','문족.md','본문.md'] : ['본문.md','문족.md'], fallback: !hasSummary,
     sections:secs.map(s=>({num:s.num, title:s.title, kind:s.kind, kind_ko:KIND_KO[s.kind], decided_by:s.reason, chars:blocksToMarkdown(s.blocks).length, question_rows:s.questionRows, images:imgsOf(s), output: OUTS.find(o=>o[1].includes(s.kind))?.[0]??null}))},null,1));
   fs.writeFileSync(path.join(od,'강조.json'), JSON.stringify({source:path.basename(fp), legend:{3:'王',2:'빨강·형광펜',1:'굵게',0:'곁말(회색)'}, items:emph.filter(e=>keepKinds.has(e.kind)).map(({top,...e})=>e)},null,1));
   const lv=l=>emph.filter(e=>e.level===l&&keepKinds.has(e.kind)).length;
-  rep.push({file:base.slice(0,24), kinds:secs.slice(1).map(s=>s.kind[0]+(s.reason==='content'?'*':'')).join(''), summary:hasSummary, colorHit:`${hit}/${hit+miss}`, 王:lv(3), red_hl:lv(2), imgs:`${kept}/${(r.images||[]).length}`, imgMB:`${(a/1e6).toFixed(1)}→${(b/1e6).toFixed(1)}`, s:((Date.now()-t0)/1000).toFixed(0)});
+  for(const w of warnings) console.log(`⚠ ${base.slice(0,30)}: ${w}`);
+  rep.push({file:base.slice(0,24), warn:warnings.length, kinds:secs.slice(1).map(s=>s.kind[0]+(s.reason==='content'?'*':'')).join(''), summary:hasSummary, colorHit:`${hit}/${hit+miss}`, 王:lv(3), red_hl:lv(2), imgs:`${kept}/${(r.images||[]).length}`, imgMB:`${(a/1e6).toFixed(1)}→${(b/1e6).toFixed(1)}`, s:((Date.now()-t0)/1000).toFixed(0)});
 }
 console.table(rep);

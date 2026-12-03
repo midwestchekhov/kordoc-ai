@@ -1,27 +1,10 @@
 import { parse } from 'kordoc'; import fs from 'fs'; import path from 'path';
 // 사용: node lib/questions.mjs <출력폴더> <족보 파일…>
 const OUT=process.argv[2], FILES=process.argv.slice(3);
-import { splitSections, hdr, isQuestionRow } from './sections.mjs';
-import { fileMeta, qid, yr, profIn } from './meta.mjs';
-const N=t=>(t||'').replace(/[➀-➄]/g,c=>String.fromCharCode(0x2460+c.charCodeAt(0)-0x2780));
-const IMG=/!\[[^\]]*\]\(([^)]+)\)/g, imgsIn=s=>[...(s||'').matchAll(IMG)].map(m=>m[1]), noImg=s=>(s||'').replace(IMG,'').replace(/\n{2,}/g,'\n').trim();
-const examIn=s=>(/(1차|2차|중간평가|분기말평가|재시험|기말|본1|본2|CDP\d{4})/g.exec(s||'')||[])[0]||null;
-
-function question(row){
-  const L={...row[0],text:N(row[0].text)}, R={...row[1],text:N(row[1].text)}; if(!/정답/.test(R.text)) return null;
-  let answer=null, expl;
-  const nt=(R.blocks||[]).find(x=>x.type==='table');
-  if(nt && /정답/.test(nt.table.cells[0][0].text)) { answer=N(nt.table.cells[0][1]?.text).trim(); expl=(R.blocks||[]).filter(x=>x!==nt).map(x=>x.text??'').join('\n'); }
-  else { answer=/정답\s*\/?\s*([^\n]*)/.exec(R.text)?.[1].trim(); expl=R.text.replace(/^[\s\S]*?정답[^\n]*\n?/,''); }
-  expl=expl.replace(/^\s*<해설>\s*/,'').trim();
-  const lines=L.text.split('\n'), header=lines[0].trim(), ci=lines.findIndex(l=>/^\s*[①②③④⑤]/.test(l));
-  const choices=ci<0?[]:lines.slice(ci).join('\n').split(/(?=[①②③④⑤])/).map(s=>s.trim()).filter(Boolean);
-  const stem=(ci<0?lines.slice(1):lines.slice(1,ci)).join('\n').trim();
-  const type=choices.length>=2?'mcq':/OX|O,\s*X/i.test(header)||/^[OX]$/.test(answer||'')?'ox':/해설\s*참조/.test(answer||'')?'recall':'short';
-  return {header, stem: stem||header, choices, answer, explanation:expl, type, images:[...imgsIn(L.text),...imgsIn(R.text)]};
-}
-// same question in several years: "25년 1차 76번 = 24년 1차 75번"
-const appearances=h=>{ const parts=h.split(/\s*=\s*/); if(parts.length<2) return null; return parts.map(p=>({year:yr(p), exam:examIn(p), number:(/(\d+)\s*번/.exec(p)||[])[1]||null, raw:p.trim()})); };
+import { splitSections } from './sections.mjs';
+import { fileMeta } from './meta.mjs';
+import { buildBank, countAnswerMarks, imgsIn } from './bank.mjs';
+const IMG=/!\[[^\]]*\]\(([^)]+)\)/g, noImg=s=>(s||'').replace(IMG,'').replace(/\n{2,}/g,'\n').trim();
 
 // ---- image notes
 const EMPH=/王|★|강조|중요|꼭|외우|외워|시험|출제|문족|만년|기억/; const PASS=/언급\s*(없|X|안)|넘어가|넘기|참고(만|용)|알\s*필요(는|가)?\s*없|중요하지\s*않|설명\s*X|안\s*하셨|스킵|skip/i;
@@ -46,31 +29,19 @@ for(const fp of FILES){
   const r=await parse(fs.readFileSync(fp),{imageFormat:'webp'});
   if(!r?.blocks) throw new Error(`kordoc 이 읽지 못함: ${r?.error||r?.code||'까닭 모름'}${/unzip|압축|size|크기|limit|한도/i.test(String(r?.error))?' (압축 해제 한도: KORDOC_MAX_UNZIP_MB 를 더 크게)':''}`);
   const fm=fileMeta(fp,r.blocks); const base=f.replace(/\.hwpx?$/i,''), od=path.join(OUT,base); fs.mkdirSync(od,{recursive:true});
-  const { secs, secOf, hasSummary } = splitSections(r.blocks);
-  const bank=[]; let group=null, gProf=null, gYear=null, lastProf=null, curSec=null;
-  r.blocks.forEach((b,j)=>{ const s=secOf[j]; if(!s) return; if(s!==curSec){ curSec=s; group=null; gProf=null; gYear=null; lastProf=null; }
-    if(s.kind!=='exam'&&s.kind!=='practice'&&!s.questionRows) return;  // 문항 표가 섞인 다른 장도 문항은 뽑는다
-    if(b.type==='paragraph' && /^Part\s*\d/i.test(b.text)){ lastProf=null; }
-    if(b.type==='paragraph' && b.text.length<80 && (/^[A-Z]\.\s?\S/.test(b.text) || /(20\d\d|\d\d)\s*년.*(문족|문제|평가)/.test(b.text) || /(자작|확인|예상)\s*문제/.test(b.text))){
-      group=b.text.trim(); gYear=yr(group); const p=profIn(group); if(p){ gProf=p; lastProf=p; } else gProf=null; }
-    if(b.type!=='table'||b.table.cols!==2||hdr(b)) return;
-    for(const row of b.table.cells){ if(!isQuestionRow(row)) continue; const q=question(row); if(!q) continue;
-      const selfMade=/자작|예상|확인\s*문제/.test((group||'')+s.title+q.header);
-      let profSrc='group', prof=gProf; if(!prof && lastProf){ prof=lastProf; profSrc='carried'; } if(!prof && (selfMade || gYear===2026)){ prof=fm.professor; profSrc='file'; }
-      const qy=appearances(q.header)?.[0].year ?? yr(q.header) ?? gYear; if(!prof && fm.first_year && qy && qy>=fm.first_year){ prof=fm.professor; profSrc='first-year-rule'; } if(!prof){ prof=null; profSrc= /모름/.test(group||'')?'unknown':'unstated'; }
-      const app=appearances(q.header);
-      bank.push({ id:qid(fm,base,bank.length+1), section:{num:s.num, title:s.title, kind:s.kind},
-        meta:{ subject:fm.subject, lecture:fm.lecture, professor:prof, professor_source:profSrc, year: app?.[0].year ?? yr(q.header) ?? gYear ?? (selfMade?(fm.date?+fm.date.slice(0,4):null):null), exam: examIn(q.header)||examIn(group), source: selfMade?(/확인/.test((group||'')+s.title+q.header)?'lecture-check':'student-made'):'past-exam', group, appearances: app,
-          flags:{ in_scope_this_year: /★/.test(q.header)?true:/✘|범위\s*밖/.test(q.header)?false:null, recalled:/복기/.test(q.header+(group||'')), uncertain:/불확실|추정/.test(q.header+(group||'')) } },
-        ...q });
-    }
-  });
+  const { secOf, warnings } = splitSections(r.blocks);
+  const { bank, dropped, extracted } = buildBank({ blocks:r.blocks, secOf, fm, base });
+  // 검증: 문서의 정답 칸 수와 뽑힌 문항 수 (상태.json 에도 옮겨 적는다)
+  const marks=countAnswerMarks(r.blocks);
+  const check={ answer_marks:marks, extracted, duplicates_merged:dropped, questions:bank.length, missing:Math.max(0,marks-extracted),
+    by_section:Object.entries(bank.reduce((a,q)=>{ const k=`${q.section.num}. ${q.section.title}`; a[k]=(a[k]||0)+1; return a; },{})).map(([section,n])=>({section,n})),
+    warnings:[...warnings, ...(marks>extracted?[`정답 칸 ${marks}개 중 ${extracted}개만 문항으로 뽑혔습니다: ${marks-extracted}개가 빠졌을 수 있습니다`]:[])] };
   let images=collectImages(r.blocks, secOf);
   // tag images that belong to questions
   const qImgs=new Map(bank.flatMap(q=>q.images.map(n=>[n,q.id]))); for(const im of images) if(qImgs.has(im.file)){ im.question_id=qImgs.get(im.file); im.signal='question'; }
-  fs.writeFileSync(`${od}/문제은행.json`, JSON.stringify({source:f, document:fm, questions:bank},null,1));
+  fs.writeFileSync(`${od}/문제은행.json`, JSON.stringify({source:f, document:fm, check, questions:bank},null,1));
   fs.writeFileSync(`${od}/그림목록.json`, JSON.stringify({source:f, images},null,1));
   const c=(a,k,v)=>a.filter(x=>x[k]===v).length;
-  summary.push({lecture:fm.lecture, prof:fm.professor, q:bank.length, withYear:bank.filter(q=>q.meta.year).length, withProf:bank.filter(q=>q.meta.professor).length, profCarried:bank.filter(q=>q.meta.professor_source==='carried').length, dupLinked:bank.filter(q=>q.meta.appearances).length, imgs:images.length, emph:c(images,'signal','emphasized'), passed:c(images,'signal','passed'), mixed:c(images,'signal','mixed'), neutral:c(images,'signal','neutral'), inQ:c(images,'signal','question')});
+  summary.push({lecture:(fm.lecture||'').slice(0,20), marks, q:bank.length, withYear:bank.filter(q=>q.meta.year).length, withProf:bank.filter(q=>q.meta.professor).length, dup:dropped, imgs:images.length, emph:c(images,'signal','emphasized'), passed:c(images,'signal','passed'), mixed:c(images,'signal','mixed'), neutral:c(images,'signal','neutral'), inQ:c(images,'signal','question')});
 }
 if(summary.length) console.table(summary);

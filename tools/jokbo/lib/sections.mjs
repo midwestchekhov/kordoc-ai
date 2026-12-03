@@ -8,13 +8,18 @@
 //   body     그 밖 (필족 본문)
 //   prelude  첫 장 제목 앞 (표지·목차·족원 말·출제 경향)
 
+import { anchorOf, tableUnits } from './anchor.mjs';
+
 export const ROMAN = /^(Ⅰ|Ⅱ|Ⅲ|Ⅳ|Ⅴ|Ⅵ|Ⅶ|Ⅷ|Ⅸ|Ⅹ|Ⅺ|Ⅻ|X{0,1}(?:IX|IV|V?I{0,3}))\.?$/;
 export const cleanTitle = t => t.split('\n')[0].replace(/\s+(\d{2})?(교수님|족원|족장|족|교)\)\s.*$/, '').trim();
 
+// 장 제목 표: 1행 2열 `| Ⅰ | 제목 |` 이 기본. 1행 3열(`| Ⅰ | 제목 | 쪽 |`)·1칸 표 `Ⅰ. 제목` 도 받는다
 export function hdr(b) {
-  if (b.type !== 'table' || b.table.rows !== 1 || b.table.cols !== 2) return null;
-  const [a, t] = b.table.cells[0].map(c => (c.text || '').trim());
-  return a && ROMAN.test(a) && t ? { num: a.replace(/\.$/, ''), title: cleanTitle(t) } : null;
+  if (b.type !== 'table' || b.table.rows !== 1) return null;
+  const cs = b.table.cells[0].map(c => (c.text || '').trim());
+  if (b.table.cols === 2 || b.table.cols === 3) { const [a, t] = cs; return a && ROMAN.test(a) && t && !/^[\d\s.]+$/.test(t) ? { num: a.replace(/\.$/, ''), title: cleanTitle(t) } : null; }
+  if (b.table.cols === 1) { const m = PARA_HDR.exec(cs[0]?.split('\n')[0] || ''); return m ? { num: m[1], title: cleanTitle(m[2]) } : null; }
+  return null;
 }
 const PARA_HDR = /^\s*(Ⅰ|Ⅱ|Ⅲ|Ⅳ|Ⅴ|Ⅵ|Ⅶ|Ⅷ|Ⅸ|Ⅹ|Ⅺ|Ⅻ|X{0,1}(?:IX|IV|V?I{1,3}|V))\.\s+(\S.{0,60})$/;
 function paraHdr(b) {
@@ -36,21 +41,23 @@ export function hasBunba(t) {
 }
 
 export function classifyTitle(t) {
-  if (/(확인|자작|예상|연습|모의|복습)\s*문제|퀴즈|quiz/i.test(t)) return { kind: 'practice', reason: 'title' };
+  // 요약 꼴 이름(급분바 등)이 있으면 "급분바 + 확인 문제" 처럼 문제 말이 같이 있어도 요약 장이다(안의 문항은 그대로 뽑힌다)
   if (hasBunba(t) || /요약|핵심\s*정리|정리본|^\s*정리|summary/i.test(t)) return { kind: 'summary', reason: 'title' };
+  if (/(확인|자작|예상|연습|모의|복습)\s*문[제항]|퀴즈|quiz/i.test(t)) return { kind: 'practice', reason: 'title' };
   if (/문족|기출|족보\s*문제|past\s*exam/i.test(t)) return { kind: 'exam', reason: 'title' };
   return { kind: 'body', reason: 'title' };
 }
 
 // 문항 줄: 2칸 표의 한 줄, 오른칸이 "정답" 으로 시작하고 그 뒤에 답이 있다 (급분바 표의 "정답률"·"정답을 가르는 조건" 같은 칸은 아님)
 export const isQuestionRow = row => row.length === 2 && (row[0]?.text || '').trim().length >= 2 && /^\s*정답\s*([\/:|\n]|\s)\s*\S/.test(row[1]?.text || '');
+// 표 하나의 문항 수 = 정답 칸 수 (한 표에 문항이 여러 개, 정답이 작은 표 안·옆 칸에 있어도)
+export const qRowsOf = b => b.type === 'table' && !hdr(b) ? tableUnits(b.table).filter(u => anchorOf(u.text)).length : 0;
 export function questionRows(blocks) {
   let q = 0, tables = 0;
-  for (const b of blocks) if (b.type === 'table' && !hdr(b)) { tables++; if (b.table.cols === 2) q += b.table.cells.filter(isQuestionRow).length; }
+  for (const b of blocks) if (b.type === 'table' && !hdr(b)) { tables++; q += qRowsOf(b); }
   return { q, tables };
 }
 
-const qRowsOf = b => b.type === 'table' && b.table.cols === 2 && !hdr(b) ? b.table.cells.filter(isQuestionRow).length : 0;
 const GROUP_HEAD = /문족|기출|족보\s*문제|\d{2,4}\s*년|^\s*[A-Z]\.\s|평가|교수님|Part\s*\d/i;
 // 장 안에서 문족이 시작하는 블록 번호 (없으면 -1): 첫 문항 표부터 끝까지 문항 표가 2줄 이상이고 다른 표보다 많을 때.
 // 첫 문항 표 바로 앞의 짧은 묶음 제목 문단("2025년 문족", "A. …")도 같이 가져간다
@@ -63,17 +70,38 @@ export function nestedExamStart(bs) {
   return at;
 }
 
-// 블록을 장으로 나눈다. secOf[i] = blocks[i] 가 속한 장 (장 제목 블록은 null)
-export function splitSections(blocks) {
-  const useTables = blocks.some(hdr);
-  const find = useTables ? hdr : paraHdr;
+const textLen = bs => bs.reduce((a, b) => a + (b.type === 'table' ? b.table.cells.flat().reduce((x, c) => x + (c.text || '').length, 0) : (b.text || '').length), 0);
+function cut(blocks, find) {
   const secs = [{ num: '0', title: '머리말', kind: 'prelude', reason: 'position', blocks: [] }];
   const secOf = [];
   for (const b of blocks) {
     const h = find(b);
-    if (h) { secs.push({ ...h, ...classifyTitle(h.title), blocks: [] }); secOf.push(null); }
+    if (h) { secs.push({ ...h, ...classifyTitle(h.title), head: b, blocks: [] }); secOf.push(null); }
     else { secs.at(-1).blocks.push(b); secOf.push(secs.at(-1)); }
   }
+  return { secs, secOf };
+}
+// 장 제목 꼴(표·문단·둘 다) 중 머리말이 가장 짧고 내용 있는 장이 많은 쪽. 목차의 "Ⅰ. …" 문단처럼 사이에 내용이 없는 제목은 장으로 치지 않는다
+function bestCut(blocks) {
+  const both = b => hdr(b) || paraHdr(b);
+  const tries = [['table', hdr], ['paragraph', paraHdr], ['mixed', both]].map(([style, f]) => {
+    const c = cut(blocks, f); const total = textLen(blocks) || 1;
+    // 목차: 내용 없는 장은 앞 장에 붙인다
+    for (let k = c.secs.length - 1; k >= 1; k--) if (textLen(c.secs[k].blocks) === 0 && k + 1 < c.secs.length && style !== 'table') {
+      const prev = c.secs[k - 1], moved = [c.secs[k].head, ...c.secs[k].blocks]; prev.blocks.push(...moved); for (const b of moved) c.secOf[blocks.indexOf(b)] = prev; c.secs.splice(k, 1);
+    }
+    const good = c.secs.slice(1).filter(s => textLen(s.blocks) >= 300).length, pre = textLen(c.secs[0].blocks) / total;
+    return { style, ...c, pre, score: good - (pre > 0.4 ? 5 : 0) };
+  });
+  // 표 제목으로 잘 나뉘면 그대로(장 안 "Ⅱ. 소제목" 문단을 장으로 잘못 떼지 않게). 표 제목이 없거나 머리말이 문서의 40% 를 넘으면 셋 중 나은 것
+  if (tries[0].secs.length > 1 && tries[0].pre <= 0.4) return tries[0];
+  return tries.sort((a, b) => b.score - a.score || b.secs.length - a.secs.length || (a.style === 'table' ? -1 : b.style === 'table' ? 1 : 0))[0];
+}
+
+// 블록을 장으로 나눈다. secOf[i] = blocks[i] 가 속한 장 (장 제목 블록은 null)
+export function splitSections(blocks) {
+  const { secs, secOf, style } = bestCut(blocks);
+  const useTables = style === 'table';
   // 요약·본문 장 안에 문족이 통째로 들어 있으면(장 뒷부분이 문항 표 위주) 그 부분을 따로 기출 장으로 뗀다
   for (let k = secs.length - 1; k >= 1; k--) { const s = secs[k]; if (s.kind !== 'summary' && s.kind !== 'body') continue;
     const at = nestedExamStart(s.blocks); if (at < 0) continue;
@@ -86,8 +114,17 @@ export function splitSections(blocks) {
     const { q, tables } = questionRows(s.blocks); s.questionRows = q;
     if (s.kind === 'body' && q >= 2 && q >= tables * 0.5) { s.kind = 'exam'; s.reason = 'content'; }
   }
-  // 요약이 하나도 없으면 알려 준다 (지어내지 않는다)
-  return { secs, secOf, headerStyle: useTables ? 'table' : 'paragraph', hasSummary: secs.some(s => s.kind === 'summary') };
+  return { secs, secOf, headerStyle: style, hasSummary: secs.some(s => s.kind === 'summary'), warnings: sectionWarnings(secs, blocks) };
+}
+
+// 장 나누기가 무너진 듯하면 사람이 보도록 알린다 (고치지는 않는다)
+export function sectionWarnings(secs, blocks) {
+  const w = [], total = textLen(blocks) || 1, pre = textLen(secs[0].blocks);
+  if (pre > 20000 || (pre > 5000 && pre / total > 0.4)) w.push(`머리말이 ${pre.toLocaleString()}자(문서의 ${Math.round(pre / total * 100)}%)로 너무 깁니다: 장 제목(| Ⅰ | 제목 | 표)을 못 찾았을 수 있으니 구성.json 의 sections 를 확인하세요`);
+  if (secs.length <= 1) w.push('장 제목을 하나도 못 찾았습니다: 문서 전체가 머리말로 들어갔습니다');
+  for (const s of secs.slice(1)) if ((s.kind === 'exam' || s.kind === 'practice') && !s.questionRows && textLen(s.blocks) > 3000) w.push(`"${s.num}. ${s.title}" 은 문제 장으로 분류됐는데 정답 칸이 없습니다: 갈래가 맞는지 확인하세요`);
+  if (!secs.some(s => s.kind === 'exam' || s.kind === 'practice') && !secs.some(s => s.questionRows)) w.push('문제 장(문족·확인 문제)을 못 찾았습니다');
+  return w;
 }
 
 export const KIND_KO = { prelude: '머리말', body: '본문(필족)', summary: '요약(급분바 등)', exam: '기출(문족)', practice: '연습 문제' };
